@@ -13,7 +13,7 @@ export default async function handler(req, res) {
   const { deviceId } = req.body ?? {};
   if (!deviceId) return res.status(400).json({ error: 'deviceId required' });
 
-  const { hostname, arch, agentVersion } = req.body ?? {};
+  const { hostname, os, arch, agentVersion } = req.body ?? {};
   const store = (await ecGet('devices')) ?? {};
 
   // Auto-register if unknown — handles agents that started when writes were broken
@@ -22,6 +22,7 @@ export default async function handler(req, res) {
     store[deviceId] = {
       deviceId,
       hostname:     hostname     ?? deviceId,
+      os:           os           ?? 'darwin',
       arch:         arch         ?? 'unknown',
       agentVersion: agentVersion ?? '0',
       firstSeen: now, lastSeen: now,
@@ -31,6 +32,7 @@ export default async function handler(req, res) {
   store[deviceId] = {
     ...store[deviceId],
     ...(hostname     && { hostname }),
+    ...(os           && { os }),
     ...(arch         && { arch }),
     ...(agentVersion && { agentVersion }),
     lastSeen: new Date().toISOString(),

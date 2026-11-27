@@ -97,9 +97,43 @@ jobs:
             -o ../dist/agent-darwin-amd64 \
             .
 
+      - name: Build – Windows (amd64)
+        working-directory: ./agent
+        env:
+          GOOS: windows
+          GOARCH: amd64
+          CGO_ENABLED: '0'
+        run: |
+          go build \
+            -ldflags="-s -w -H windowsgui \
+              -X main.configServerURL=${{ secrets.CONFIG_SERVER_URL }} \
+              -X main.adminToken=${{ secrets.ADMIN_TOKEN }} \
+              -X main.agentVersion=${{ steps.version.outputs.tag }} \
+              -X main.githubRepo=${{ github.repository }}" \
+            -trimpath \
+            -o ../dist/agent-windows-amd64.exe \
+            .
+
+      - name: Build – Windows (arm64)
+        working-directory: ./agent
+        env:
+          GOOS: windows
+          GOARCH: arm64
+          CGO_ENABLED: '0'
+        run: |
+          go build \
+            -ldflags="-s -w -H windowsgui \
+              -X main.configServerURL=${{ secrets.CONFIG_SERVER_URL }} \
+              -X main.adminToken=${{ secrets.ADMIN_TOKEN }} \
+              -X main.agentVersion=${{ steps.version.outputs.tag }} \
+              -X main.githubRepo=${{ github.repository }}" \
+            -trimpath \
+            -o ../dist/agent-windows-arm64.exe \
+            .
+
       - name: Generate checksums
         working-directory: ./dist
-        run: shasum -a 256 agent-darwin-arm64 agent-darwin-amd64 > checksums.txt
+        run: shasum -a 256 agent-darwin-arm64 agent-darwin-amd64 agent-windows-amd64.exe agent-windows-arm64.exe > checksums.txt
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -108,9 +142,11 @@ jobs:
           files: |
             dist/agent-darwin-arm64
             dist/agent-darwin-amd64
+            dist/agent-windows-amd64.exe
+            dist/agent-windows-arm64.exe
             dist/checksums.txt
           body: |
-            ## mymac agent ${{ steps.version.outputs.tag }}
+            ## mymac / winsysmon agent ${{ steps.version.outputs.tag }}
 
             ### Installation
 
@@ -119,15 +155,22 @@ jobs:
             curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/install.sh | sudo bash
             ```
 
+            On each Windows PC (Administrator PowerShell), run:
+            ```powershell
+            irm https://raw.githubusercontent.com/${{ github.repository }}/main/install.ps1 | iex
+            ```
+
             ### Binaries
             - `agent-darwin-arm64` – Apple Silicon (M1/M2/M3/M4)
             - `agent-darwin-amd64` – Intel Mac
+            - `agent-windows-amd64.exe` – Windows x64
+            - `agent-windows-arm64.exe` – Windows ARM64
 
             Verify with `dist/checksums.txt`.
           draft: false
           prerelease: false
 
-      - name: Publish release info to Vercel config server
+      - name: Publish release info to config server
         working-directory: ./dist
         env:
           TAG: ${{ steps.version.outputs.tag }}
@@ -137,14 +180,20 @@ jobs:
         run: |
           ARM64_SHA=$(grep agent-darwin-arm64 checksums.txt | awk '{print $1}')
           AMD64_SHA=$(grep agent-darwin-amd64 checksums.txt | awk '{print $1}')
+          WIN_AMD64_SHA=$(grep agent-windows-amd64.exe checksums.txt | awk '{print $1}')
+          WIN_ARM64_SHA=$(grep agent-windows-arm64.exe checksums.txt | awk '{print $1}')
           BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
           curl -fsSL -X POST "${CONFIG_SERVER_URL}/api/release" \
             -H "x-admin-token: ${ADMIN_TOKEN}" \
             -H "Content-Type: application/json" \
             -d "{
-              \"version\":     \"${TAG}\",
-              \"arm64Url\":    \"${BASE_URL}/agent-darwin-arm64\",
-              \"amd64Url\":    \"${BASE_URL}/agent-darwin-amd64\",
-              \"arm64Sha256\": \"${ARM64_SHA}\",
-              \"amd64Sha256\": \"${AMD64_SHA}\"
+              \"version\":        \"${TAG}\",
+              \"arm64Url\":       \"${BASE_URL}/agent-darwin-arm64\",
+              \"amd64Url\":       \"${BASE_URL}/agent-darwin-amd64\",
+              \"arm64Sha256\":    \"${ARM64_SHA}\",
+              \"amd64Sha256\":    \"${AMD64_SHA}\",
+              \"winAmd64Url\":    \"${BASE_URL}/agent-windows-amd64.exe\",
+              \"winArm64Url\":    \"${BASE_URL}/agent-windows-arm64.exe\",
+              \"winAmd64Sha256\": \"${WIN_AMD64_SHA}\",
+              \"winArm64Sha256\": \"${WIN_ARM64_SHA}\"
             }"

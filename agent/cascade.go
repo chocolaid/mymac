@@ -1,3 +1,5 @@
+//go:build darwin
+
 // cascade.go – automatic TCC capability acquisition
 //
 // When a mackit command needs a TCC-protected capability (screen capture,

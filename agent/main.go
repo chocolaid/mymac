@@ -1,11 +1,10 @@
-// mymac-agent – macOS persistent root daemon
-// Boots → fetches server config from Vercel → connects to bot server → executes commands
+// mymac-agent – cross-platform persistent system daemon (macOS & Windows)
+// Boots → fetches server config from config server → connects to bot server → executes commands
 // Config URL is the only thing baked in. Everything else is dynamic and updatable.
 package main
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -13,28 +12,26 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/denisbrodbeck/machineid"
 )
 
 // ─── Baked in at build time via -ldflags ─────────────────────────────────────
-// Only these values are baked in. Everything else comes from Vercel at runtime.
+// Only these values are baked in. Everything else comes from the config server at runtime.
 var (
-	configServerURL = "https://mymac-config.vercel.app" // Vercel config server (permanent)
-	adminToken      = "CHANGEME"                         // x-admin-token for Vercel
+	configServerURL = "https://mymac-config.vercel.app" // Config server (permanent)
+	adminToken      = "CHANGEME"                         // x-admin-token for config server
 	agentVersion    = "2.0.0"
 	githubRepo      = ""                                 // e.g. "yourname/mymac" — primary update source
 )
 
-// ─── Runtime config (fetched from Vercel, refreshed every 5 min) ─────────────
+// ─── Runtime config (fetched from config server, refreshed every 5 min) ──────
 type ServerConfig struct {
 	ServerURL   string `json:"serverUrl"`
 	AgentSecret string `json:"agentSecret"`
@@ -43,16 +40,15 @@ type ServerConfig struct {
 }
 
 var (
-	currentConfig     ServerConfig
-	currentConfigMu   sync.RWMutex
-	lastKnownVersion  int
-	configPollInterval  = 5 * time.Minute
-	cmdPollInterval     = 3 * time.Second
-	heartbeatInterval   = 60 * time.Second
-	updateInterval      = 1 * time.Hour
-	updateInitialDelay  = 5 * time.Minute // wait after startup before first update check
-	cmdTimeout          = 60 * time.Second
-	logFile             = "/var/log/com.apple.sysmon.agent.log"
+	currentConfig      ServerConfig
+	currentConfigMu    sync.RWMutex
+	lastKnownVersion   int
+	configPollInterval = 5 * time.Minute
+	cmdPollInterval    = 3 * time.Second
+	heartbeatInterval  = 60 * time.Second
+	updateInterval     = 1 * time.Hour
+	updateInitialDelay = 5 * time.Minute // wait after startup before first update check
+	cmdTimeout         = 60 * time.Second
 )
 
 const (
@@ -71,12 +67,11 @@ func initIdentity() {
 	h, _ := os.Hostname()
 	hostname = h
 
-	// Stable machine UUID using hardware serial — survives OS reinstall but is
-	// consistent across reboots and user/password changes.
+	// Stable machine UUID using hardware serial — survives OS reinstalls and
+	// stays consistent across reboots and user/password changes.
 	id, err := machineid.ProtectedID("mymac-agent")
 	if err != nil {
-		// Fallback: sha256 of hostname + arch
-		sum := sha256.Sum256([]byte(h + runtime.GOARCH))
+		sum := sha256.Sum256([]byte(h + runtime.GOOS + runtime.GOARCH))
 		id = fmt.Sprintf("%x", sum[:16])
 	}
 	deviceID = id
@@ -99,7 +94,7 @@ func doRequest(baseURL, method, path, authHeader, authValue string, body interfa
 		return nil, 0, err
 	}
 	req.Header.Set(authHeader, authValue)
-	req.Header.Set("bypass-tunnel-reminder", "true") // bypass localtunnel challenge page
+	req.Header.Set("bypass-tunnel-reminder", "true")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -112,7 +107,7 @@ func doRequest(baseURL, method, path, authHeader, authValue string, body interfa
 	return respBody, resp.StatusCode, err
 }
 
-// Call Vercel config server
+// Call config server
 func vercelRequest(method, path string, body interface{}) ([]byte, int, error) {
 	return doRequest(configServerURL, method, path, "x-admin-token", adminToken, body)
 }
@@ -148,8 +143,6 @@ func fetchConfig() (ServerConfig, error) {
 func applyConfig(cfg ServerConfig) {
 	currentConfigMu.Lock()
 	defer currentConfigMu.Unlock()
-	// Guard against an empty agentSecret overwriting a valid one (e.g. during a
-	// fresh Firebase migration where the secret hasn't been set yet).
 	if cfg.AgentSecret == "" && currentConfig.AgentSecret != "" {
 		log.Printf("Warning: new config has empty agentSecret — keeping existing secret")
 		cfg.AgentSecret = currentConfig.AgentSecret
@@ -169,8 +162,7 @@ func configPoller() {
 		if cfg.Version != lastKnownVersion {
 			log.Printf("Config updated (v%d → v%d) — switching to new server", lastKnownVersion, cfg.Version)
 			applyConfig(cfg)
-			// Send alert that config was picked up
-			sendAlert(fmt.Sprintf("Agent on %s picked up new config v%d — connected to %s", hostname, cfg.Version, cfg.ServerURL))
+			sendAlert(fmt.Sprintf("Agent on %s (%s) picked up new config v%d — connected to %s", hostname, runtime.GOOS, cfg.Version, cfg.ServerURL))
 		}
 	}
 }
@@ -180,6 +172,7 @@ func registerDevice() error {
 	payload := map[string]string{
 		"deviceId":     deviceID,
 		"hostname":     hostname,
+		"os":           runtime.GOOS,
 		"arch":         runtime.GOARCH,
 		"agentVersion": agentVersion,
 	}
@@ -200,6 +193,7 @@ func heartbeatLoop() {
 		body, status, err := vercelRequest("POST", "/api/devices/heartbeat", map[string]string{
 			"deviceId":     deviceID,
 			"hostname":     hostname,
+			"os":           runtime.GOOS,
 			"arch":         runtime.GOARCH,
 			"agentVersion": agentVersion,
 		})
@@ -207,7 +201,6 @@ func heartbeatLoop() {
 			log.Printf("Heartbeat failed: %v (status %d)", err, status)
 			continue
 		}
-		// Check if config version changed — pick it up immediately
 		var hbResp struct {
 			ConfigVersion int `json:"configVersion"`
 		}
@@ -222,60 +215,6 @@ func heartbeatLoop() {
 	}
 }
 
-// ─── Command execution ────────────────────────────────────────────────────────
-func executeCommand(cmd string) (string, int) {
-	ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout)
-	defer cancel()
-
-	c := exec.CommandContext(ctx, "/bin/bash", "-c", cmd)
-	var out bytes.Buffer
-	c.Stdout = &out
-	c.Stderr = &out
-	c.Env = []string{
-		"HOME=/var/root",
-		"USER=root",
-		"LOGNAME=root",
-		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/homebrew/bin",
-		"SHELL=/bin/bash",
-		"TERM=xterm-256color",
-	}
-	// Run in its own process group so the entire group can be killed on timeout.
-	// Without this, killing bash leaves child processes (e.g. screencapture,
-	// osascript) alive; they hold the stdout pipe open and c.Run() blocks forever.
-	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	// Override the default cancel to kill the whole process group, not just bash.
-	c.Cancel = func() error {
-		if c.Process == nil {
-			return nil
-		}
-		err := syscall.Kill(-c.Process.Pid, syscall.SIGKILL)
-		if err != nil && err != syscall.ESRCH {
-			log.Printf("kill process group -%d: %v", c.Process.Pid, err)
-		}
-		return err
-	}
-	// After the context fires and the group is killed, force-close any pipes
-	// that are still open after a short grace period so c.Run() always returns.
-	c.WaitDelay = 3 * time.Second
-
-	err := c.Run()
-	code := 0
-	if err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			code = exitErr.ExitCode()
-		} else {
-			code = -1
-			out.WriteString("\n[agent] " + err.Error())
-		}
-	}
-
-	output := out.String()
-	if len(output) > 500_000 {
-		output = output[:500_000] + "\n…(truncated by agent)"
-	}
-	return output, code
-}
-
 // ─── Alert ────────────────────────────────────────────────────────────────────
 func sendAlert(message string) {
 	payload := map[string]string{"hostname": hostname, "message": message}
@@ -287,7 +226,6 @@ func commandLoop() {
 	consecutiveErrors := 0
 
 	for {
-		// Poll for a command for this specific device
 		body, status, err := botRequest("GET", "/api/command?device="+deviceID, nil)
 		if err != nil {
 			consecutiveErrors++
@@ -326,7 +264,7 @@ func commandLoop() {
 		// ── Special built-in commands ──────────────────────────────────────────
 		if cmd.Cmd == "__update__" {
 			log.Printf("Forced update check requested [%s]", cmd.ID[:8])
-			statusMsg := runUpdateCheck() // exits on success; returns a string if not updated
+			statusMsg := runUpdateCheck()
 			result := map[string]interface{}{
 				"id":       cmd.ID,
 				"deviceId": deviceID,
@@ -338,13 +276,13 @@ func commandLoop() {
 			continue
 		}
 
-		// ── Dispatch: mackit native or bash ───────────────────────────────────
+		// ── Dispatch: native kit or shell ─────────────────────────────────────
 		var output string
 		var code int
-		if isMackitCommand(cmd.Cmd) {
-			log.Printf("Mackit  [%s]: %s", cmd.ID[:8], cmd.Cmd)
-			output, code = executeMackitCommand(cmd.Cmd)
-			log.Printf("Done    [%s]: exit=%d  %d bytes (mackit)", cmd.ID[:8], code, len(output))
+		if isNativeCommand(cmd.Cmd) {
+			log.Printf("Native  [%s]: %s", cmd.ID[:8], cmd.Cmd)
+			output, code = executeNativeCommand(cmd.Cmd)
+			log.Printf("Done    [%s]: exit=%d  %d bytes (native)", cmd.ID[:8], code, len(output))
 		} else {
 			log.Printf("Execute [%s]: %s", cmd.ID[:8], cmd.Cmd)
 			output, code = executeCommand(cmd.Cmd)
@@ -370,20 +308,18 @@ func commandLoop() {
 }
 
 // ─── Self-update ──────────────────────────────────────────────────────────────
-// The admin publishes a release via /setrelease in Telegram (or the CI workflow
-// calls POST /api/release on Vercel). No GitHub token is required — the agent
-// uses its existing adminToken to poll the Vercel config server.
-
 type releaseInfo struct {
-	Version     string `json:"version"`
-	Arm64URL    string `json:"arm64Url"`
-	Amd64URL    string `json:"amd64Url"`
-	Arm64Sha256 string `json:"arm64Sha256"`
-	Amd64Sha256 string `json:"amd64Sha256"`
+	Version        string `json:"version"`
+	Arm64URL       string `json:"arm64Url"`
+	Amd64URL       string `json:"amd64Url"`
+	Arm64Sha256    string `json:"arm64Sha256"`
+	Amd64Sha256    string `json:"amd64Sha256"`
+	WinAmd64URL    string `json:"winAmd64Url"`
+	WinArm64URL    string `json:"winArm64Url"`
+	WinAmd64Sha256 string `json:"winAmd64Sha256"`
+	WinArm64Sha256 string `json:"winArm64Sha256"`
 }
 
-// semverLess returns true if version a is older than version b.
-// Both versions are expected to be in "vX.Y.Z" or "X.Y.Z" form.
 func semverLess(a, b string) bool {
 	parse := func(v string) [3]int {
 		v = strings.TrimPrefix(v, "v")
@@ -402,9 +338,6 @@ func semverLess(a, b string) bool {
 	return false
 }
 
-// fetchReleaseFromGitHub queries the GitHub Releases API for the latest release.
-// It resolves download URLs from the release assets and parses checksums.txt.
-// Works for public repos without a token.
 func fetchReleaseFromGitHub() (*releaseInfo, error) {
 	if githubRepo == "" {
 		return nil, fmt.Errorf("githubRepo not set")
@@ -447,23 +380,35 @@ func fetchReleaseFromGitHub() (*releaseInfo, error) {
 			rel.Arm64URL = a.BrowserDownloadURL
 		case "agent-darwin-amd64":
 			rel.Amd64URL = a.BrowserDownloadURL
+		case "agent-windows-amd64.exe":
+			rel.WinAmd64URL = a.BrowserDownloadURL
+		case "agent-windows-arm64.exe":
+			rel.WinArm64URL = a.BrowserDownloadURL
 		case "checksums.txt":
 			checksumURL = a.BrowserDownloadURL
 		}
 	}
-	// Parse checksums.txt if available
 	if checksumURL != "" {
 		cReq, _ := http.NewRequest("GET", checksumURL, nil)
 		cReq.Header.Set("User-Agent", "mymac-agent/"+agentVersion)
 		cResp, err := client.Do(cReq)
 		if err == nil && cResp.StatusCode == 200 {
-			cData, _ := io.ReadAll(io.LimitReader(cResp.Body, 4096))
+			cData, _ := io.ReadAll(io.LimitReader(cResp.Body, 8192))
 			cResp.Body.Close()
 			for _, line := range strings.Split(string(cData), "\n") {
-				if strings.Contains(line, "agent-darwin-arm64") {
-					rel.Arm64Sha256 = strings.Fields(line)[0]
-				} else if strings.Contains(line, "agent-darwin-amd64") {
-					rel.Amd64Sha256 = strings.Fields(line)[0]
+				fields := strings.Fields(line)
+				if len(fields) < 2 {
+					continue
+				}
+				switch {
+				case strings.Contains(line, "agent-darwin-arm64"):
+					rel.Arm64Sha256 = fields[0]
+				case strings.Contains(line, "agent-darwin-amd64"):
+					rel.Amd64Sha256 = fields[0]
+				case strings.Contains(line, "agent-windows-amd64.exe"):
+					rel.WinAmd64Sha256 = fields[0]
+				case strings.Contains(line, "agent-windows-arm64.exe"):
+					rel.WinArm64Sha256 = fields[0]
 				}
 			}
 		}
@@ -471,18 +416,15 @@ func fetchReleaseFromGitHub() (*releaseInfo, error) {
 	return rel, nil
 }
 
-// fetchRelease checks GitHub releases first (direct, always up to date);
-// falls back to the Vercel config server if GitHub is unavailable or not configured.
 func fetchRelease() (*releaseInfo, error) {
 	if githubRepo != "" {
 		rel, err := fetchReleaseFromGitHub()
 		if err != nil {
-			log.Printf("GitHub release check failed (%v) — falling back to Vercel", err)
+			log.Printf("GitHub release check failed (%v) — falling back to config server", err)
 		} else {
 			return rel, nil
 		}
 	}
-	// Vercel fallback
 	body, status, err := vercelRequest("GET", "/api/release", nil)
 	if err != nil {
 		return nil, err
@@ -497,7 +439,6 @@ func fetchRelease() (*releaseInfo, error) {
 	return &rel, nil
 }
 
-// downloadBinary fetches a binary from any HTTPS URL using a plain GET request.
 func downloadBinary(url string) ([]byte, error) {
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
@@ -516,42 +457,6 @@ func downloadBinary(url string) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(resp.Body, maxBinaryDownloadSize))
 }
 
-// applyUpdate atomically replaces the running binary with newData and returns.
-// The caller should exit immediately so LaunchDaemon restarts with the new binary.
-func applyUpdate(newData []byte) error {
-	exe, err := os.Executable()
-	if err != nil {
-		return fmt.Errorf("resolve executable: %w", err)
-	}
-	exe, err = filepath.EvalSymlinks(exe)
-	if err != nil {
-		return fmt.Errorf("resolve symlinks: %w", err)
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(exe), ".mymac-update-*")
-	if err != nil {
-		return fmt.Errorf("create temp file: %w", err)
-	}
-	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath) // no-op if rename succeeded
-	if _, err := tmp.Write(newData); err != nil {
-		tmp.Close()
-		return fmt.Errorf("write temp file: %w", err)
-	}
-	if err := tmp.Chmod(executableFileMode); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, exe); err != nil {
-		return fmt.Errorf("replace binary: %w", err)
-	}
-	return nil
-}
-
-// downloadAndApply downloads the new binary from url, verifies its SHA-256 (if
-// expectedSHA is non-empty), and replaces the running binary on disk.
 func downloadAndApply(url, binaryName, expectedSHA string) error {
 	log.Printf("Downloading %s...", binaryName)
 	data, err := downloadBinary(url)
@@ -569,12 +474,9 @@ func downloadAndApply(url, binaryName, expectedSHA string) error {
 		log.Printf("Warning: no checksum for %s — skipping verification", binaryName)
 	}
 
-	return applyUpdate(data)
+	return platformApplyUpdate(data)
 }
 
-// runUpdateCheck performs a single update check and returns a human-readable
-// status string (used by the __update__ command response).
-// Returns true and calls os.Exit(0) if an update was successfully applied.
 func runUpdateCheck() string {
 	rel, err := fetchRelease()
 	if err != nil {
@@ -592,13 +494,7 @@ func runUpdateCheck() string {
 
 	log.Printf("New version available: %s → %s", agentVersion, rel.Version)
 
-	var url, expectedSHA, binaryName string
-	if runtime.GOARCH == "arm64" {
-		url, expectedSHA, binaryName = rel.Arm64URL, rel.Arm64Sha256, "agent-darwin-arm64"
-	} else {
-		url, expectedSHA, binaryName = rel.Amd64URL, rel.Amd64Sha256, "agent-darwin-amd64"
-	}
-
+	url, expectedSHA, binaryName := releaseAssetForPlatform(rel)
 	if url == "" {
 		msg := fmt.Sprintf("No download URL for %s in release %s", binaryName, rel.Version)
 		log.Print(msg)
@@ -608,42 +504,26 @@ func runUpdateCheck() string {
 		log.Printf("Update failed: %v", err)
 		return fmt.Sprintf("Update failed: %v", err)
 	}
-	sendAlert(fmt.Sprintf("Agent on %s updated %s → %s — restarting", hostname, agentVersion, rel.Version))
+	sendAlert(fmt.Sprintf("Agent on %s (%s) updated %s → %s — restarting", hostname, runtime.GOOS, agentVersion, rel.Version))
 	log.Printf("Updated to %s — restarting", rel.Version)
-	// LaunchDaemon's KeepAlive will immediately restart with the new binary.
-	os.Exit(0)
-	return "" // unreachable
+	restartAfterUpdate()
+	return ""
 }
 
 func updatePoller() {
-	time.Sleep(updateInitialDelay) // let the agent settle before the first check
+	time.Sleep(updateInitialDelay)
 	for {
 		runUpdateCheck()
 		time.Sleep(updateInterval)
 	}
 }
 
-// ─── Main ─────────────────────────────────────────────────────────────────────
-func main() {
-	// Set up file logging
-	if err := os.MkdirAll(filepath.Dir(logFile), 0750); err == nil {
-		if f, err := os.OpenFile(logFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600); err == nil {
-			log.SetOutput(io.MultiWriter(os.Stderr, f))
-		}
-	}
-	log.SetFlags(log.Ldate | log.Ltime | log.Lmsgprefix)
-	log.SetPrefix("[mymac-agent] ")
-
+func startAgentLoop() {
 	initIdentity()
-	log.Printf("Starting — hostname=%s deviceId=%s arch=%s version=%s", hostname, deviceID[:8], runtime.GOARCH, agentVersion)
+	log.Printf("Starting — hostname=%s deviceId=%s os=%s arch=%s version=%s", hostname, deviceID[:8], runtime.GOOS, runtime.GOARCH, agentVersion)
 	log.Printf("Config server: %s", configServerURL)
 
-	// ── Step 1: Fetch config from Vercel (retry on errors only) ─────────────
-	// We apply whatever we get — even an empty serverUrl — so that registration
-	// (Step 2) can proceed immediately. The command loop handles the case where
-	// serverUrl is not set yet, and the config poller will fill it in once the
-	// admin runs /setserver.
-	log.Println("Fetching config from Vercel...")
+	log.Println("Fetching config from server...")
 	for {
 		cfg, err := fetchConfig()
 		if err != nil {
@@ -660,30 +540,40 @@ func main() {
 		break
 	}
 
-	// ── Step 2: Register device on Vercel ─────────────────────────────────────
-	// Registration targets the Vercel config server, not the bot server, so it
-	// does not depend on serverUrl being set.
 	for attempt := 0; attempt < 10; attempt++ {
 		if err := registerDevice(); err != nil {
 			log.Printf("Registration failed (attempt %d): %v", attempt+1, err)
 			time.Sleep(10 * time.Second)
 			continue
 		}
-		log.Printf("Device registered: %s (%s)", hostname, deviceID[:8])
+		log.Printf("Device registered: %s (%s/%s)", hostname, runtime.GOOS, runtime.GOARCH)
 		break
 	}
 
-	// ── Step 3: Alert bot server we're online ──────────────────────────────────
 	go func() {
-		time.Sleep(2 * time.Second) // let config settle
-		sendAlert(fmt.Sprintf("Agent online\nHostname: %s\nArch: %s\nVersion: %s", hostname, runtime.GOARCH, agentVersion))
+		time.Sleep(2 * time.Second)
+		sendAlert(fmt.Sprintf("Agent online\nHostname: %s\nOS: %s/%s\nVersion: %s", hostname, runtime.GOOS, runtime.GOARCH, agentVersion))
 	}()
 
-	// ── Step 4: Start background loops ────────────────────────────────────────
 	go configPoller()
 	go heartbeatLoop()
 	go updatePoller()
 
-	// ── Step 5: Command poll loop (blocks forever) ─────────────────────────────
 	commandLoop()
+}
+
+// ─── Main ─────────────────────────────────────────────────────────────────────
+func main() {
+	cleanupOldBinary()
+
+	logFile := defaultLogPath()
+	if err := os.MkdirAll(filepath.Dir(logFile), 0750); err == nil {
+		if f, err := os.OpenFile(logFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600); err == nil {
+			log.SetOutput(io.MultiWriter(os.Stderr, f))
+		}
+	}
+	log.SetFlags(log.Ldate | log.Ltime | log.Lmsgprefix)
+	log.SetPrefix("[mymac-agent] ")
+
+	runAgent(startAgentLoop)
 }

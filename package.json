@@ -1,0 +1,14 @@
+{
+  "name": "mymac",
+  "version": "2.0.0",
+  "private": true,
+  "workspaces": [
+    "config-server",
+    "bot"
+  ],
+  "scripts": {
+    "dev": "npm --prefix config-server run dev",
+    "build": "npm --prefix config-server run build",
+    "start": "npm --prefix config-server run start"
+  }
+}

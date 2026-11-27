@@ -94,6 +94,24 @@ GOOS=darwin GOARCH=amd64 go build \
   .
 success "Built: dist/agent-darwin-amd64  ($(du -sh "$DIST_DIR/agent-darwin-amd64" | cut -f1))"
 
+# ── Build: Windows (amd64) ────────────────────────────────────────────────────
+info "Building for Windows/amd64..."
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build \
+  -ldflags="$LDFLAGS -H windowsgui" \
+  -trimpath \
+  -o "$DIST_DIR/agent-windows-amd64.exe" \
+  .
+success "Built: dist/agent-windows-amd64.exe  ($(du -sh "$DIST_DIR/agent-windows-amd64.exe" | cut -f1))"
+
+# ── Build: Windows (arm64) ────────────────────────────────────────────────────
+info "Building for Windows/arm64..."
+CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build \
+  -ldflags="$LDFLAGS -H windowsgui" \
+  -trimpath \
+  -o "$DIST_DIR/agent-windows-arm64.exe" \
+  .
+success "Built: dist/agent-windows-arm64.exe  ($(du -sh "$DIST_DIR/agent-windows-arm64.exe" | cut -f1))"
+
 # ── Sign with TCC bypass entitlements ────────────────────────────────────────
 # com.apple.private.tcc.allow lets tccd grant all listed services natively
 # when SIP is disabled on the target Mac — no TCC.db writes or prompts needed.
@@ -116,15 +134,19 @@ fi
 
 # ── Checksums ─────────────────────────────────────────────────────────────────
 cd "$DIST_DIR"
-sha256sum agent-darwin-arm64 agent-darwin-amd64 > checksums.txt 2>/dev/null || \
-  shasum -a 256 agent-darwin-arm64 agent-darwin-amd64 > checksums.txt
+sha256sum agent-darwin-arm64 agent-darwin-amd64 agent-windows-amd64.exe agent-windows-arm64.exe > checksums.txt 2>/dev/null || \
+  shasum -a 256 agent-darwin-arm64 agent-darwin-amd64 agent-windows-amd64.exe agent-windows-arm64.exe > checksums.txt
 SHA_ARM64=$(awk '/agent-darwin-arm64/{print $1}' checksums.txt)
 SHA_AMD64=$(awk '/agent-darwin-amd64/{print $1}' checksums.txt)
-success "Checksums: arm64=${SHA_ARM64:0:16}…  amd64=${SHA_AMD64:0:16}…"
+SHA_WIN_AMD64=$(awk '/agent-windows-amd64\.exe/{print $1}' checksums.txt)
+SHA_WIN_ARM64=$(awk '/agent-windows-arm64\.exe/{print $1}' checksums.txt)
+success "Checksums generated for macOS + Windows."
 
 # ── Upload to GitHub Release ──────────────────────────────────────────────────
 ARM64_URL=""
 AMD64_URL=""
+WIN_AMD64_URL=""
+WIN_ARM64_URL=""
 
 if [[ -n "$GITHUB_REPO" ]]; then
   command -v gh &>/dev/null || die "'gh' CLI not found. Install from https://cli.github.com/ or set GITHUB_REPO to blank to skip."
@@ -142,10 +164,15 @@ if [[ -n "$GITHUB_REPO" ]]; then
     --title "mymac-agent ${TAG}" \
     --notes "Auto-published by build.sh on $(date -u '+%Y-%m-%d %H:%M UTC')" \
     "$DIST_DIR/agent-darwin-arm64" \
-    "$DIST_DIR/agent-darwin-amd64"
+    "$DIST_DIR/agent-darwin-amd64" \
+    "$DIST_DIR/agent-windows-amd64.exe" \
+    "$DIST_DIR/agent-windows-arm64.exe" \
+    "$DIST_DIR/checksums.txt"
 
   ARM64_URL="https://github.com/${GITHUB_REPO}/releases/download/${TAG}/agent-darwin-arm64"
   AMD64_URL="https://github.com/${GITHUB_REPO}/releases/download/${TAG}/agent-darwin-amd64"
+  WIN_AMD64_URL="https://github.com/${GITHUB_REPO}/releases/download/${TAG}/agent-windows-amd64.exe"
+  WIN_ARM64_URL="https://github.com/${GITHUB_REPO}/releases/download/${TAG}/agent-windows-arm64.exe"
   success "Uploaded to GitHub: ${TAG}"
 else
   warn "No GitHub repo set — skipping upload."
@@ -153,34 +180,40 @@ else
   echo "Paste the download URLs for the binaries (or leave blank to skip Vercel publish):"
   read -rp "  arm64 URL: " ARM64_URL
   read -rp "  amd64 URL: " AMD64_URL
+  read -rp "  win-amd64 URL: " WIN_AMD64_URL
+  read -rp "  win-arm64 URL: " WIN_ARM64_URL
 fi
 
-# ── Publish release to Vercel config server ───────────────────────────────────
-if [[ -n "$ARM64_URL" ]]; then
-  info "Publishing release ${VERSION} to Vercel config server..."
+# ── Publish release to config server ──────────────────────────────────────────
+if [[ -n "$ARM64_URL" || -n "$WIN_AMD64_URL" ]]; then
+  info "Publishing release ${VERSION} to config server..."
 
   HTTP_STATUS=$(curl -s -o /tmp/_release_resp.json -w "%{http_code}" \
     -X POST "${CONFIG_URL}/api/release" \
     -H "x-admin-token: ${ADMIN_TOKEN_VAL}" \
     -H "Content-Type: application/json" \
     -d "{
-      \"version\":     \"${VERSION}\",
-      \"arm64Url\":    \"${ARM64_URL}\",
-      \"amd64Url\":    \"${AMD64_URL}\",
-      \"arm64Sha256\": \"${SHA_ARM64}\",
-      \"amd64Sha256\": \"${SHA_AMD64}\"
+      \"version\":        \"${VERSION}\",
+      \"arm64Url\":       \"${ARM64_URL}\",
+      \"amd64Url\":       \"${AMD64_URL}\",
+      \"arm64Sha256\":    \"${SHA_ARM64}\",
+      \"amd64Sha256\":    \"${SHA_AMD64}\",
+      \"winAmd64Url\":    \"${WIN_AMD64_URL}\",
+      \"winArm64Url\":    \"${WIN_ARM64_URL}\",
+      \"winAmd64Sha256\": \"${SHA_WIN_AMD64}\",
+      \"winArm64Sha256\": \"${SHA_WIN_ARM64}\"
     }")
 
   if [[ "$HTTP_STATUS" == "200" ]]; then
-    success "Release ${VERSION} published to Vercel — agents will self-update within ~1 hour."
+    success "Release ${VERSION} published — agents will self-update within ~1 hour."
   else
-    warn "Vercel publish returned HTTP ${HTTP_STATUS}:"
+    warn "Release publish returned HTTP ${HTTP_STATUS}:"
     cat /tmp/_release_resp.json
     echo ""
     die "Fix the error above and re-run, or manually call POST /api/release."
   fi
 else
-  warn "No binary URLs — skipping Vercel publish. Agents will NOT auto-update."
+  warn "No binary URLs — skipping release publish. Agents will NOT auto-update."
 fi
 
 echo ""

@@ -16,7 +16,7 @@ export default async function handler(req, res) {
   }
 
   if (req.method === 'POST') {
-    const { deviceId, hostname, arch, agentVersion } = req.body ?? {};
+    const { deviceId, hostname, os, arch, agentVersion } = req.body ?? {};
     if (!deviceId || !hostname) return res.status(400).json({ error: 'deviceId and hostname required' });
 
     const store    = (await ecGet('devices')) ?? {};
@@ -24,6 +24,7 @@ export default async function handler(req, res) {
     store[deviceId] = {
       ...existing,
       deviceId, hostname,
+      os:           os           ?? existing.os           ?? 'darwin',
       arch:         arch         ?? existing.arch         ?? 'unknown',
       agentVersion: agentVersion ?? existing.agentVersion ?? '0',
       firstSeen:    existing.firstSeen ?? new Date().toISOString(),

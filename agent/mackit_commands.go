@@ -1,3 +1,5 @@
+//go:build darwin
+
 // mackit_commands.go – native mackit command dispatcher
 //
 // Commands prefixed with "__mackit__:" are intercepted in commandLoop and
